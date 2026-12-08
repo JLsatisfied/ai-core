@@ -1,4 +1,4 @@
-// Token 黑名单（退出登录后失效的 token）
+// Token 黑名单（退出登录、refresh 轮换后失效的 token）
 // key: jti, value: 过期时间戳(ms)
 const tokenBlacklist = new Map()
 
@@ -13,4 +13,11 @@ const isTokenBlacklisted = (jti) => {
     return true
 }
 
-module.exports = { tokenBlacklist, isTokenBlacklisted }
+// 把已解码的 token（payload 含 jti、exp）加入黑名单，直到它自然过期
+const revokeToken = (payload) => {
+    if (payload && payload.jti && payload.exp) {
+        tokenBlacklist.set(payload.jti, payload.exp * 1000)
+    }
+}
+
+module.exports = { tokenBlacklist, isTokenBlacklisted, revokeToken }

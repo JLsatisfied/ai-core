@@ -8,7 +8,7 @@ const pdf = require('pdf-parse');
 const fs = require('fs');
 const { authenticateToken } = require('../middleware/auth')
 const validateFields = require('../middleware/validator')
-const { toolDefinitions, executeTool } = require('../util/aiTools')
+const { toolDefinitions, webSearchTool, searchWeb, executeTool } = require('../util/aiTools')
 
 // 工具调用最多循环 3 轮，最后一轮不再下发工具，强制模型基于已有结果回答，避免无限调用
 const MAX_TOOL_ROUNDS = 3
@@ -67,20 +67,28 @@ const writeSSEError = (res, message) => {
 }
 
 // 单轮流式请求：把上游分片原样转发给前端，同时收集本轮正文和工具调用。
-// 前端只消费 delta.content / delta.reasoning_content，工具调用的分片不会影响展示
+// 前端消费正文、思考和联网搜索事件；函数工具的分片只在服务端拼接
 const streamChatRound = async (openai, params, res, controller) => {
     const gptStream = await openai.chat.completions.create(params, { signal: controller.signal })
     startSSE(res)
     const toolCalls = new Map()
     let assistantContent = ''
+    let reasoningContent = ''
     let finishReason = ''
+    let serverToolCalls = null
     for await (const chunk of gptStream) {
-        if (res.writableEnded || res.destroyed) return { aborted: true, toolCalls: [] }
+        if (res.writableEnded || res.destroyed) {
+            return { aborted: true, toolCalls: [], assistantContent, reasoningContent, serverToolCalls }
+        }
         res.write(`data: ${JSON.stringify(chunk)}\n\n`)
         const choice = chunk.choices && chunk.choices[0]
         if (!choice) continue
         const delta = choice.delta || {}
         if (typeof delta.content === 'string') assistantContent += delta.content
+        if (typeof delta.reasoning_content === 'string') reasoningContent += delta.reasoning_content
+        // 联网搜索由上游执行。续写函数工具时要把本轮 server_tool_calls 原样带回。
+        const calls = delta.server_tool_calls || (choice.message && choice.message.server_tool_calls)
+        if (Array.isArray(calls)) serverToolCalls = calls
         // tool_calls 是增量分片：id/name 只在首片出现，arguments 会分多片拼接
         if (Array.isArray(delta.tool_calls)) {
             for (const part of delta.tool_calls) {
@@ -103,10 +111,37 @@ const streamChatRound = async (openai, params, res, controller) => {
     }
     return {
         assistantContent,
+        reasoningContent,
         toolCalls: [...toolCalls.values()],
+        serverToolCalls,
         finishReason,
         aborted: controller.signal.aborted
     }
+}
+
+// 历史轮次不能带回 reasoning_content，否则思考模式的下一问会被上游拒绝。
+// 同一次请求里的工具续写会在循环中重新附上本轮思考内容。
+const latestUserQuestion = (messages) => {
+    if (!Array.isArray(messages)) return ''
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+        const item = messages[index]
+        if (item && item.role === 'user' && typeof item.content === 'string' && item.content.trim()) {
+            return item.content.trim().slice(0, 128)
+        }
+    }
+    return ''
+}
+
+const stripReasoning = (messages) => {
+    if (!Array.isArray(messages)) return []
+    return messages.map((item) => {
+        if (!item || typeof item !== 'object' || !Object.prototype.hasOwnProperty.call(item, 'reasoning_content')) {
+            return item
+        }
+        const rest = { ...item }
+        delete rest.reasoning_content
+        return rest
+    })
 }
 
 // 会话标题：上游的 title 参数与客户端工具在关闭思考时不能同时出现，
@@ -136,7 +171,7 @@ const requestSessionTitle = async (openai, messages, model, signal) => {
 // deepseek大模型 SSE 流式对话
 // 必须登录后调用：该接口使用服务端 API Key，未鉴权时任何人都可无限消耗额度
 ai.post('/deepseekMoudle', authenticateToken, async (req, res) => {
-    const { text, moduleId, thinking, title } = req.body || {}
+    const { text, moduleId, thinking, title, webSearch } = req.body || {}
     if (!Array.isArray(text) || text.length === 0 || !moduleId) {
         return res.status(400).json({ code: 1, msg: '对话参数不完整' })
     }
@@ -170,7 +205,17 @@ ai.post('/deepseekMoudle', authenticateToken, async (req, res) => {
 
     try {
         // 工具调用闭环：模型可能先调用工具，拿到结果后再继续生成，最多循环 MAX_TOOL_ROUNDS 轮
-        let messages = text
+        let messages = stripReasoning(text)
+        const hints = []
+        if (thinking === true) {
+            hints.push('请用中文进行思考，推理过程只写在思考里，不要写进最终回答。')
+        }
+        if (webSearch === true) {
+            hints.push('用户已开启联网搜索。需要事实、新闻、数据或你不确定的信息时，先搜索互联网，再根据检索结果回答，并引用资料来源。')
+        }
+        if (hints.length) {
+            messages = [{ role: 'system', content: hints.join('\n') }].concat(messages)
+        }
         let rounds = 0
         while (true) {
             const allowTools = rounds < MAX_TOOL_ROUNDS
@@ -179,10 +224,16 @@ ai.post('/deepseekMoudle', authenticateToken, async (req, res) => {
                 model: moduleId,
                 stream: true
             };
-            // 实时信息（日期、天气）必须由工具提供，避免模型凭记忆编造
+            // 日期/天气工具写了「必须先调用」。深度思考开着时模型会跳过推理直接调工具，
+            // 思考面板就是空的；和联网搜索一起开时，也会打断上游的深度搜索。
+            // 关闭思考且未联网时才附带这两个函数。联网搜索不能用 tool_choice 点名强制。
             if (allowTools) {
-                params.tools = toolDefinitions
-                params.tool_choice = 'auto'
+                const tools = thinking === true || webSearch === true ? [] : toolDefinitions.slice()
+                if (webSearch === true) tools.push(webSearchTool)
+                if (tools.length) {
+                    params.tools = tools
+                    params.tool_choice = 'auto'
+                }
             }
             // 思考模式由前端「贤者沉思」开关通过 thinking 显式控制：
             // disabled 时模型不输出 reasoning_content，普通模式可以立即开始回答；
@@ -197,17 +248,25 @@ ai.post('/deepseekMoudle', authenticateToken, async (req, res) => {
             if (!allowTools || round.finishReason !== 'tool_calls' || round.toolCalls.length === 0) break
 
             // 先把带 tool_calls 的 assistant 消息回填，再逐个执行工具并回填 tool 消息，
-            // 下一轮模型据此生成最终回答
-            messages = messages.concat({
+            // 下一轮模型据此生成最终回答。
+            // 思考模式下，这一轮的 reasoning_content 必须原样带回，否则上游会直接 400。
+            const assistantMessage = {
                 role: 'assistant',
-                content: round.assistantContent || '',
+                content: round.assistantContent || null,
                 tool_calls: round.toolCalls
-            })
+            }
+            if (thinking === true) {
+                assistantMessage.reasoning_content = round.reasoningContent || ''
+            }
+            if (Array.isArray(round.serverToolCalls) && round.serverToolCalls.length) {
+                assistantMessage.server_tool_calls = round.serverToolCalls
+            }
+            messages = messages.concat(assistantMessage)
             for (const call of round.toolCalls) {
                 const result = await executeTool(
                     call.function && call.function.name,
                     call.function && call.function.arguments,
-                    { signal: controller.signal }
+                    { signal: controller.signal, oriQuestion: latestUserQuestion(messages) }
                 )
                 messages = messages.concat({
                     role: 'tool',
@@ -246,19 +305,12 @@ ai.post('/webSearch', [authenticateToken, validateFields(['query'])], async (req
         return res.json({ code: 1, msg: '搜索内容不能为空' })
     }
     try {
-        const { data } = await axios.post('https://api.deepseek.com/v1/tools/search', {
+        const results = await searchWeb({
             query: searchQuery,
-            count: Math.min(50, Math.max(1, Number(count) || 5)),
-            ori_question: ori_question ? String(ori_question).slice(0, 128) : undefined,
-            need_content: false
-        }, {
-            headers: {
-                Authorization: `Bearer ${process.env.DEEPSEEK_APIKEY}`,
-                'Content-Type': 'application/json'
-            },
-            timeout: 15000
+            count,
+            oriQuestion: ori_question,
+            signal: undefined
         })
-        const results = Array.isArray(data && data.results) ? data.results : []
         return res.json({ code: 0, msg: '成功', data: results })
     } catch (err) {
         console.error('网页搜索失败:', err.response?.data || err.message)

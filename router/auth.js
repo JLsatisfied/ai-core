@@ -2,15 +2,26 @@ const express = require('express');
 const auth = express.Router();
 const bcrypt = require('bcryptjs')
 const jwt = require('jsonwebtoken');
-const crypto = require('crypto')
 const svgCaptcha = require('svg-captcha');
 const forge = require('node-forge')
 const db = require('../config/mysqlConfig')
 const resend = require('../config/resendConfig')
 const validateFields = require('../middleware/validator')
 const { generatePassword } = require('../util/tool')
-const { authenticateToken, generateAppId, keys } = require('../middleware/auth')
-const { tokenBlacklist } = require('../util/blacklist')
+const {
+    authenticateToken,
+    generateAppId,
+    signAccessToken,
+    signRefreshToken,
+    verifyRefreshToken,
+    getRefreshToken,
+    setRefreshCookie,
+    clearRefreshCookie,
+    buildSessionPayload,
+    REFRESH_TTL,
+    FREE_LOGIN_REFRESH_TTL
+} = require('../middleware/auth')
+const { revokeToken } = require('../util/blacklist')
 
 const salt = bcrypt.genSaltSync(10);
 
@@ -207,7 +218,6 @@ auth.post('/login', validateFields(['user', 'password']), async (req, res) => {
         const { user, password, freeLogin } = req.body;
         const decryptUser = decryptData(user)
         const decryptPassword = decryptData(password)
-        const expiresIn = freeLogin ? '30d' : '1d'
 
         if (!decryptUser) {
             return res.json({ code: 4, msg: '账号信息有误，请重新输入' })
@@ -227,26 +237,70 @@ auth.post('/login', validateFields(['user', 'password']), async (req, res) => {
             return res.json({ code: 2, msg: '密码不正确' })
         }
 
-        const rules = { id: results[0].id, name: results[0].username, jti: crypto.randomUUID() }
-        jwt.sign(rules, keys, { expiresIn }, (tokenErr, token) => {
-            if (tokenErr) {
-                console.error('token生成失败:', tokenErr)
-                return res.status(500).json({ code: 5, msg: '服务暂时不可用，请稍后重试' })
-            }
-            res.json({ code: 0, msg: '登录成功', token })
-        })
+        try {
+            const userRow = results[0]
+            const accessToken = signAccessToken(userRow)
+            const refreshToken = signRefreshToken(
+                userRow,
+                freeLogin ? FREE_LOGIN_REFRESH_TTL : REFRESH_TTL
+            )
+            // refresh token 交给 HttpOnly Cookie；access token 返回给前端
+            setRefreshCookie(res, refreshToken)
+            res.json(buildSessionPayload(accessToken, refreshToken, '登录成功'))
+        } catch (tokenErr) {
+            console.error('token生成失败:', tokenErr)
+            return res.status(500).json({ code: 5, msg: '服务暂时不可用，请稍后重试' })
+        }
     } catch (err) {
         return dbError(res, err)
     }
 })
 
-// 退出登录（将 token 加入黑名单）
-auth.post('/logout', (req, res) => {
-    const token = req.headers['authorization'].split(' ')[1];
-    const decoded = jwt.decode(token);
-    if (decoded && decoded.jti && decoded.exp) {
-        tokenBlacklist.set(decoded.jti, decoded.exp * 1000);
+// 刷新 access token：refresh token 从 HttpOnly Cookie 读取，轮换后旧的立即失效
+auth.post('/refresh', async (req, res) => {
+    let payload
+    try {
+        const refreshToken = getRefreshToken(req)
+        if (!refreshToken) throw new Error('missing refresh token')
+        payload = verifyRefreshToken(refreshToken)
+    } catch (err) {
+        clearRefreshCookie(res)
+        return res.status(401).json({ code: 6, msg: '登录状态已失效，请重新登录' })
     }
+
+    try {
+        const [results] = await query('select * from users where id = ? limit 1', [payload.id])
+        if (results.length === 0) {
+            clearRefreshCookie(res)
+            return res.status(401).json({ code: 6, msg: '登录状态已失效，请重新登录' })
+        }
+
+        const userRow = results[0]
+        // 轮换：旧 refresh token 立即作废，防止被窃取后重复使用
+        revokeToken(payload)
+        // 保持原 refresh token 的绝对过期时间，避免无限续期
+        const remainingSeconds = payload.exp
+            ? Math.max(60, payload.exp - Math.floor(Date.now() / 1000))
+            : REFRESH_TTL
+        const accessToken = signAccessToken(userRow)
+        const refreshToken = signRefreshToken(userRow, remainingSeconds)
+        setRefreshCookie(res, refreshToken)
+        return res.json(buildSessionPayload(accessToken, refreshToken, '刷新成功'))
+    } catch (err) {
+        return dbError(res, err)
+    }
+})
+
+// 退出登录（access / refresh token 都加入黑名单，并清掉 Cookie）
+auth.post('/logout', (req, res) => {
+    const authHeader = req.headers['authorization']
+    const accessToken = authHeader && authHeader.split(' ')[1]
+    if (accessToken) revokeToken(jwt.decode(accessToken))
+
+    const refreshToken = getRefreshToken(req)
+    if (refreshToken) revokeToken(jwt.decode(refreshToken))
+
+    clearRefreshCookie(res)
     res.json({ code: 0, msg: '已退出登录' });
 })
 
