@@ -181,28 +181,6 @@ const fetchWeather = async (location, signal) => {
     }
 }
 
-// DeepSeek 网页搜索。密钥只留在服务端，旧的 /webSearch 接口仍走这一次请求。
-const searchWeb = async ({ query, count, oriQuestion, signal } = {}) => {
-    const searchQuery = String(query || '').trim().slice(0, 128)
-    if (!searchQuery) throw new Error('搜索内容不能为空')
-    if (!process.env.DEEPSEEK_APIKEY) throw new Error('搜索服务未配置')
-
-    const { data } = await axios.post('https://api.deepseek.com/v1/tools/search', {
-        query: searchQuery,
-        count: Math.min(50, Math.max(1, Number(count) || 8)),
-        ori_question: oriQuestion ? String(oriQuestion).slice(0, 128) : undefined,
-        need_content: false
-    }, {
-        headers: {
-            Authorization: `Bearer ${process.env.DEEPSEEK_APIKEY}`,
-            'Content-Type': 'application/json'
-        },
-        timeout: 15000,
-        signal
-    })
-    return Array.isArray(data && data.results) ? data.results : []
-}
-
 // 工具执行统一入口：参数解析失败、未知工具、上游异常都转成 { error } 交还给模型，
 // 由模型向用户解释，避免单个工具失败导致整轮对话中断
 const executeTool = async (name, argumentsJson, options = {}) => {
@@ -223,4 +201,4 @@ const executeTool = async (name, argumentsJson, options = {}) => {
     }
 }
 
-module.exports = { toolDefinitions, webSearchTool, searchWeb, executeTool }
+module.exports = { toolDefinitions, webSearchTool, executeTool }

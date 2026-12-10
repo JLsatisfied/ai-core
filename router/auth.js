@@ -327,17 +327,6 @@ auth.get('/getUser', authenticateToken, async (req, res) => {
     }
 })
 
-// 修改个人头像和昵称
-auth.post('/updateUser', [authenticateToken, validateFields(['nickname', 'img_url', 'username'])], async (req, res) => {
-    try {
-        const { nickname, img_url, username } = req.body;
-        await query('update users set nickname = ?, img_url = ? where username = ?', [nickname, img_url, username])
-        res.json({ code: 0, msg: '保存成功' })
-    } catch (err) {
-        return dbError(res, err)
-    }
-})
-
 // 验证码生成
 auth.get('/captcha', (req, res) => {
     const captcha = svgCaptcha.create({

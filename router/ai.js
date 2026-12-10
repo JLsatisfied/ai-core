@@ -1,40 +1,12 @@
 const express = require('express');
 const ai = express.Router();
 const axios = require('axios')
-const CryptoJS = require('crypto-js')
 const OpenAI = require('openai')
-const multer = require('multer')
-const pdf = require('pdf-parse');
-const fs = require('fs');
 const { authenticateToken } = require('../middleware/auth')
-const validateFields = require('../middleware/validator')
-const { toolDefinitions, webSearchTool, searchWeb, executeTool } = require('../util/aiTools')
+const { toolDefinitions, webSearchTool, executeTool } = require('../util/aiTools')
 
 // 工具调用最多循环 3 轮，最后一轮不再下发工具，强制模型基于已有结果回答，避免无限调用
 const MAX_TOOL_ROUNDS = 3
-
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    cb(null, 'uploads/');
-  },
-  filename: (req, file, cb) => {
-    const decodedName = Buffer.from(file.originalname, 'latin1').toString('utf8');
-    cb(null, `${decodedName}`);
-  }
-});
-const upload = multer({
-    storage,
-    fileFilter: (req, file, cb) => {
-        if (!(file.mimetype == 'application/pdf')) {
-            cb(new Error('仅支持上传 PDF 文件'), false);
-        } else {
-            cb(null, true);
-        }
-    },
-    limits: {
-        fileSize: 1 * 1024 * 1024,
-    },
-});
 
 // DeepSeek 上游异常 → 前端可直接展示的提示。
 // 注意：上游 401 表示服务端 API Key 无效，不是用户 token 失效，
@@ -297,28 +269,6 @@ ai.post('/deepseekMoudle', authenticateToken, async (req, res) => {
     }
 })
 
-// DeepSeek 网页搜索（返回标题、链接、摘要，供模型参考）
-ai.post('/webSearch', [authenticateToken, validateFields(['query'])], async (req, res) => {
-    const { query, count, ori_question } = req.body
-    const searchQuery = String(query).trim().slice(0, 128)
-    if (!searchQuery) {
-        return res.json({ code: 1, msg: '搜索内容不能为空' })
-    }
-    try {
-        const results = await searchWeb({
-            query: searchQuery,
-            count,
-            oriQuestion: ori_question,
-            signal: undefined
-        })
-        return res.json({ code: 0, msg: '成功', data: results })
-    } catch (err) {
-        console.error('网页搜索失败:', err.response?.data || err.message)
-        const message = err.response?.status === 402 ? '搜索服务余额不足' : '网页搜索失败，请稍后再试'
-        return res.json({ code: 1, msg: message })
-    }
-})
-
 // DeepSeek 语音合成：把回答文本转成 WAV 音频流，供前端「朗读」播放
 // 必须登录后调用：该接口消耗服务端 API Key 额度，不能匿名开放
 ai.post('/tts', authenticateToken, async (req, res) => {
@@ -385,83 +335,5 @@ ai.post('/tts', authenticateToken, async (req, res) => {
         if (!res.writableEnded && !res.destroyed) res.end()
     }
 })
-
-// 图片生成（讯飞星火）
-ai.post('/queryImg', [authenticateToken, validateFields(['prompt'])], (req, res) => {
-    const { prompt } = req.body
-    const XUNFEI_CONFIG = {
-        APPID: process.env.XUNFEI_APPID,
-        API_SECRET: process.env.XUNFEI_API_SECRET,
-        API_KEY: process.env.XUNFEI_API_KEY,
-        API_URL: 'https://spark-api.cn-huabei-1.xf-yun.com/v2.1/tti',
-    }
-    const host = 'spark-api.xf-yun.com';
-    const date = new Date().toUTCString();
-    const algorithm = 'hmac-sha256';
-    const headers = 'host date request-line';
-    const requestLine = 'POST /v2.1/tti HTTP/1.1';
-    const signature_origin = `host: ${host}\ndate: ${date}\n${requestLine}`;
-
-    const signature = CryptoJS.HmacSHA256(signature_origin, XUNFEI_CONFIG.API_SECRET);
-    const sign = CryptoJS.enc.Base64.stringify(signature);
-
-    const authorization_origin = `api_key="${XUNFEI_CONFIG.API_KEY}", algorithm="${algorithm}", headers="${headers}", signature="${sign}"`;
-    const authorization = CryptoJS.enc.Base64.stringify(CryptoJS.enc.Utf8.parse(authorization_origin));
-
-    const url = `${XUNFEI_CONFIG.API_URL}?authorization=${authorization}&date=${encodeURI(date)}&host=${host}`;
-    const requestBody = {
-        header: { app_id: XUNFEI_CONFIG.APPID },
-        parameter: { chat: { domain: "general", width: 640, height: 640 } },
-        payload: { message: { text: [{ role: "user", content: prompt }] } }
-    };
-
-    axios({ method: 'post', url, headers: { 'Content-Type': 'application/json' }, data: requestBody })
-        .then(response => {
-            res.status(200).json({ code: 0, msg: '成功', imglist: response.data })
-        })
-        .catch(error => {
-            res.status(500).json({ code: 4, msg: '图片生成失败' })
-        });
-})
-
-// 上传PDF文件（需登录，避免匿名请求占用磁盘和服务端解析资源）
-ai.post('/uploadFile', authenticateToken, upload.single('avatar'), async (req, res) => {
-    if (!req.file) {
-        return res.status(400).json({ code: 1, msg: '请选择要上传的 PDF 文件' })
-    }
-    try {
-        const dataBuffer = fs.readFileSync(req.file.path);
-        const pdfData = await pdf(dataBuffer);
-        const imageUrl = `${req.protocol}://${req.get('host')}/uploads/${req.file.filename}`;
-        return res.json({
-            code: 0,
-            msg: '上传成功',
-            data: {
-                originalName: req.file.filename,
-                text: pdfData.text,
-                metadata: pdfData.metadata,
-                numPages: pdfData.numpages,
-                url: imageUrl
-            }
-        });
-    } catch (err) {
-        // 解析失败时删除已落盘的文件，避免留下无效文件；同时防止异常变成未捕获的 Promise 拒绝
-        fs.unlink(req.file.path, () => {});
-        return res.status(500).json({ code: 1, msg: '文件解析失败，请确认是有效的 PDF 后重试' })
-    }
-});
-
-// multer 错误处理
-ai.use((err, req, res, next) => {
-  if (err instanceof multer.MulterError) {
-    if (err.code === 'LIMIT_FILE_SIZE') {
-      return res.status(413).json({ code: 1, msg: '文件大小不能超过 1MB', maxSize: '1MB' });
-    }
-    return res.status(400).json({ code: 1, msg: '文件上传失败，请重试' });
-  } else if (err) {
-    return res.status(500).json({ code: 1, msg: '服务器错误，请稍后重试' });
-  }
-  next();
-});
 
 module.exports = ai
