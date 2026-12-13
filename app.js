@@ -5,7 +5,7 @@ const express = require('express');
 const path = require('path');
 const cors = require('cors');
 const passport = require('passport');
-const history = require('connect-history-api-fallback');
+// const history = require('connect-history-api-fallback');
 const session = require('express-session');
 
 const app = express();
@@ -36,15 +36,15 @@ app.use('/aicg', require('./router/user'));
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
 // ==================== 5. 静态文件（在 history fallback 之前注册） ====================
-app.use('/docs', express.static(path.join(__dirname, 'star')));
+// app.use('/docs', express.static(path.join(__dirname, 'star')));
 
 // SPA history fallback（仅对主应用生效）
-app.use(history());
-app.use('/', express.static(path.join(__dirname, 'dist')));
-app.use(express.static(path.join(__dirname, 'customerService')));
-app.get('/kefu.html', (req, res) => {
-  res.sendFile(path.join(__dirname, 'customerService', 'index.html'));
-});
+// app.use(history());
+// app.use('/', express.static(path.join(__dirname, 'dist')));
+// app.use(express.static(path.join(__dirname, 'customerService')));
+// app.get('/kefu.html', (req, res) => {
+//   res.sendFile(path.join(__dirname, 'customerService', 'index.html'));
+// });
 
 // ==================== 6. 全局错误处理 ====================
 app.use((err, req, res, next) => {
