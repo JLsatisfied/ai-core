@@ -23,17 +23,40 @@ SET FOREIGN_KEY_CHECKS = 0;
 -- ----------------------------
 CREATE TABLE IF NOT EXISTS `users`  (
   `id` int NOT NULL AUTO_INCREMENT,
-  `username` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
+  `username` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
   `password` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
-  `nickname` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
-  `img_url` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL,
-  `characterClass` char(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL,
-  `email` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL,
-  `ip` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL,
-  `appid` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
+  `nickname` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
+  `email` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
+  `img_url` mediumtext CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL,
+  `ip` varchar(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL,
+  `appid` char(36) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
+  `password_reset_hash` char(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL,
+  `password_reset_expires` bigint NULL DEFAULT NULL,
+  `token_version` int NOT NULL DEFAULT 0,
+  `created_at` bigint NOT NULL DEFAULT 0,
   PRIMARY KEY (`id`) USING BTREE,
-  UNIQUE INDEX `appid_index`(`appid` ASC) USING BTREE
+  UNIQUE INDEX `uk_users_username`(`username` ASC) USING BTREE,
+  UNIQUE INDEX `uk_users_email`(`email` ASC) USING BTREE,
+  UNIQUE INDEX `appid_index`(`appid` ASC) USING BTREE,
+  INDEX `idx_password_reset_hash`(`password_reset_hash` ASC) USING BTREE
 ) ENGINE = InnoDB CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci ROW_FORMAT = Dynamic;
+
+-- 已存在的 users 表不会被上面的 CREATE 改写。旧库收成这个结构时逐条执行，某条已存在就跳过：
+-- ALTER TABLE users DROP COLUMN characterClass;
+-- ALTER TABLE users MODIFY username varchar(64) NOT NULL;
+-- ALTER TABLE users MODIFY nickname varchar(32) NOT NULL;
+-- ALTER TABLE users MODIFY email varchar(255) NOT NULL;
+-- ALTER TABLE users MODIFY img_url mediumtext NULL;
+-- ALTER TABLE users MODIFY ip varchar(128) NULL;
+-- ALTER TABLE users MODIFY appid char(36) NOT NULL;
+-- ALTER TABLE users ADD COLUMN password_reset_hash char(64) NULL;
+-- ALTER TABLE users ADD COLUMN password_reset_expires bigint NULL;
+-- ALTER TABLE users ADD COLUMN token_version int NOT NULL DEFAULT 0;
+-- ALTER TABLE users ADD COLUMN created_at bigint NOT NULL DEFAULT 0;
+-- ALTER TABLE users ADD UNIQUE INDEX uk_users_username (username);
+-- ALTER TABLE users ADD UNIQUE INDEX uk_users_email (email);
+-- ALTER TABLE users DROP INDEX idx_users_ip;
+-- ALTER TABLE users ADD INDEX idx_password_reset_hash (password_reset_hash);
 
 -- 旧的线性对话和按分类存放的分支树，当前前端不再使用
 DROP TABLE IF EXISTS `dialogue`;

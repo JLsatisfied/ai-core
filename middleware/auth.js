@@ -1,5 +1,6 @@
 const jwt = require('jsonwebtoken')
 const crypto = require('crypto')
+const db = require('../config/mysqlConfig')
 const { isTokenBlacklisted } = require('../util/blacklist')
 
 // access token 和 refresh token 用不同密钥（未单独配置时回退到 JWT_SECRET，靠 typ 区分用途）
@@ -24,6 +25,7 @@ const buildPayload = (user, type) => ({
     id: user.id,
     name: user.username,
     typ: type,
+    tv: Number(user.token_version) || 0,
     jti: crypto.randomUUID()
 })
 
@@ -72,8 +74,16 @@ const authenticateToken = (req, res, next) => {
     if (user.jti && isTokenBlacklisted(user.jti)) {
         return res.status(401).json({ code: 6, msg: REVOKED_TOKEN_MESSAGE })
     }
-    req.user = user;
-    next();
+    db.promise().query('select token_version from users where id = ? limit 1', [user.id])
+        .then(([rows]) => {
+            const current = rows.length ? Number(rows[0].token_version) || 0 : null
+            if (current === null || current !== (Number(user.tv) || 0)) {
+                return res.status(401).json({ code: 6, msg: REVOKED_TOKEN_MESSAGE })
+            }
+            req.user = user
+            next()
+        })
+        .catch(() => res.status(500).json({ code: 5, msg: '服务暂时不可用，请稍后重试' }))
 }
 
 /** 从 HttpOnly Cookie 或请求体读取 refresh token（浏览器走 Cookie，其它客户端可走 body） */
