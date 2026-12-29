@@ -6,7 +6,8 @@ const path = require('path');
 const cors = require('cors');
 const passport = require('passport');
 // const history = require('connect-history-api-fallback');
-const session = require('express-session');
+const { connectRedis } = require('./config/redisConfig');
+const { attachVerifyId } = require('./util/verifyStore');
 
 const app = express();
 
@@ -19,13 +20,8 @@ app.use(express.urlencoded({ extended: false }));
 // 对话分支树快照可能较大，放宽 JSON 请求体限制
 app.use(express.json({ limit: '10mb' }));
 
-// ==================== 2. Session（供验证码使用） ====================
-app.use(session({
-  secret: process.env.SESSION_SECRET,
-  resave: false,
-  saveUninitialized: false,
-  cookie: { secure: false, httpOnly: true, sameSite: 'lax' }
-}));
+// ==================== 2. 验证码状态放 Redis，浏览器用校验 Cookie 对应 ====================
+app.use(attachVerifyId);
 
 // ==================== 3. Passport 初始化 ====================
 app.use(passport.initialize());
@@ -54,6 +50,13 @@ app.use((err, req, res, next) => {
 
 // ==================== 7. 启动服务器 ====================
 const port = process.env.PORT || 5002;
-app.listen(port, '0.0.0.0', () => {
-  console.log(`服务器启动成功: http://0.0.0.0:${port}`);
-});
+connectRedis()
+  .then(() => {
+    app.listen(port, '0.0.0.0', () => {
+      console.log(`服务器启动成功: http://0.0.0.0:${port}`);
+    });
+  })
+  .catch((err) => {
+    console.error('Redis连接失败:', err);
+    process.exit(1);
+  });

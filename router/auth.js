@@ -30,6 +30,16 @@ const {
     challengeAlive,
     passAlive
 } = require('../util/sliderCaptcha')
+const {
+    saveCaptcha,
+    readCaptcha,
+    clearCaptcha,
+    saveSlider,
+    takeSlider,
+    saveSliderPassed,
+    takeSliderPassed,
+    clearSliderPassed
+} = require('../util/verifyStore')
 
 const salt = bcrypt.genSaltSync(10);
 
@@ -211,10 +221,11 @@ auth.post('/resetPassword', async (req, res) => {
         if (!user || !email) {
             return res.json({ code: 7, msg: '请填写账号和邮箱' })
         }
-        if (!req.session.captcha || captcha.toLowerCase() !== req.session.captcha) {
+        const savedCaptcha = await readCaptcha(req.verifyId)
+        if (!savedCaptcha || captcha.toLowerCase() !== savedCaptcha) {
             return res.json({ code: 3, msg: '验证码不正确' })
         }
-        req.session.captcha = ''
+        await clearCaptcha(req.verifyId)
         if (resetTooOften(user)) {
             return res.json({ code: 4, msg: '操作过于频繁，请 1 小时后再试' })
         }
@@ -329,7 +340,8 @@ auth.post('/register', async (req, res) => {
             return res.json({ code: 1, msg: '该邮箱已被注册' })
         }
 
-        if (req.session.captcha !== captcha.toLowerCase()) {
+        const savedCaptcha = await readCaptcha(req.verifyId)
+        if (savedCaptcha !== captcha.toLowerCase()) {
             return res.json({ code: 3, msg: '验证码不正确' })
         }
 
@@ -337,9 +349,7 @@ auth.post('/register', async (req, res) => {
             'insert into users (username, password, nickname, email, img_url, ip, appid, created_at) values (?, ?, ?, ?, ?, ?, ?, ?)',
             [user, bcrypt.hashSync(password, salt), name, email, img_url || null, ip, generateAppId(), Date.now()]
         )
-        req.session.destroy(err => {
-            if (err) console.error('session销毁失败:', err)
-        })
+        await clearCaptcha(req.verifyId)
         return res.json({ code: 0, msg: '注册成功' })
     } catch (err) {
         if (err && err.code === 'ER_DUP_ENTRY') {
@@ -366,9 +376,8 @@ auth.post('/login', validateFields(['user', 'password']), async (req, res) => {
             return res.json({ code: 4, msg: '请刷新页面后重试' })
         }
 
-        // 滑块通过只对下一次登录有效，避免同一会话反复提交
-        const sliderPassedAt = req.session.sliderPassed
-        req.session.sliderPassed = 0
+        // 滑块通过只对下一次登录有效，避免同一校验标识反复提交
+        const sliderPassedAt = await takeSliderPassed(req.verifyId)
         if (!passAlive(sliderPassedAt)) {
             return res.json({ code: 3, msg: '请先完成滑块验证' })
         }
@@ -479,55 +488,69 @@ auth.get('/getUser', authenticateToken, async (req, res) => {
     }
 })
 
-// 登录滑块：答案只留在 session，前端只拿到拼图
-auth.get('/getSliderCaptcha', (req, res) => {
-    const challenge = createSliderChallenge()
-    req.session.slider = { x: challenge.x, expiresAt: challenge.expiresAt }
-    req.session.sliderPassed = 0
-    res.json({
-        code: 0,
-        bg: challenge.bg,
-        piece: challenge.piece,
-        y: challenge.y,
-        width: challenge.width,
-        height: challenge.height,
-        pieceWidth: challenge.pieceWidth,
-        pieceHeight: challenge.pieceHeight
-    })
+// 登录滑块：答案只留在 Redis，前端只拿到拼图
+auth.get('/getSliderCaptcha', async (req, res) => {
+    try {
+        const challenge = createSliderChallenge()
+        await saveSlider(req.verifyId, { x: challenge.x, expiresAt: challenge.expiresAt })
+        await clearSliderPassed(req.verifyId)
+        res.json({
+            code: 0,
+            bg: challenge.bg,
+            piece: challenge.piece,
+            y: challenge.y,
+            width: challenge.width,
+            height: challenge.height,
+            pieceWidth: challenge.pieceWidth,
+            pieceHeight: challenge.pieceHeight
+        })
+    } catch (err) {
+        console.error('滑块验证码写入失败:', err)
+        res.json({ code: 5, msg: '服务暂时不可用，请稍后重试' })
+    }
 })
 
-auth.post('/verifySliderCaptcha', (req, res) => {
-    const challenge = req.session.slider
-    req.session.slider = null
-    const offset = Number(req.body && req.body.x)
-    const duration = Number(req.body && req.body.duration)
-    if (!challengeAlive(challenge) || !Number.isFinite(offset)) {
-        req.session.sliderPassed = 0
-        return res.json({ code: 1, msg: '滑块验证已失效，请重试' })
+auth.post('/verifySliderCaptcha', async (req, res) => {
+    try {
+        const challenge = await takeSlider(req.verifyId)
+        const offset = Number(req.body && req.body.x)
+        const duration = Number(req.body && req.body.duration)
+        if (!challengeAlive(challenge) || !Number.isFinite(offset)) {
+            await clearSliderPassed(req.verifyId)
+            return res.json({ code: 1, msg: '滑块验证已失效，请重试' })
+        }
+        if (!Number.isFinite(duration) || duration < 280 || duration > 20000) {
+            await clearSliderPassed(req.verifyId)
+            return res.json({ code: 1, msg: '滑块验证失败，请重试' })
+        }
+        if (Math.abs(offset - challenge.x) > TOLERANCE) {
+            await clearSliderPassed(req.verifyId)
+            return res.json({ code: 1, msg: '滑块验证失败，请重试' })
+        }
+        await saveSliderPassed(req.verifyId)
+        res.json({ code: 0, msg: '验证通过' })
+    } catch (err) {
+        console.error('滑块验证失败:', err)
+        res.json({ code: 5, msg: '服务暂时不可用，请稍后重试' })
     }
-    if (!Number.isFinite(duration) || duration < 280 || duration > 20000) {
-        req.session.sliderPassed = 0
-        return res.json({ code: 1, msg: '滑块验证失败，请重试' })
-    }
-    if (Math.abs(offset - challenge.x) > TOLERANCE) {
-        req.session.sliderPassed = 0
-        return res.json({ code: 1, msg: '滑块验证失败，请重试' })
-    }
-    req.session.sliderPassed = Date.now()
-    res.json({ code: 0, msg: '验证通过' })
 })
 
 // 验证码生成
-auth.get('/captcha', (req, res) => {
-    const captcha = svgCaptcha.create({
-        size: 6,
-        ignoreChars: '0o1i',
-        noise: 2,
-        color: true,
-        background: '#cc9966'
-    });
-    req.session.captcha = captcha.text.toLowerCase()
-    res.json({ code: 0, imgData: captcha.data });
+auth.get('/captcha', async (req, res) => {
+    try {
+        const captcha = svgCaptcha.create({
+            size: 6,
+            ignoreChars: '0o1i',
+            noise: 2,
+            color: true,
+            background: '#cc9966'
+        });
+        await saveCaptcha(req.verifyId, captcha.text.toLowerCase())
+        res.json({ code: 0, imgData: captcha.data });
+    } catch (err) {
+        console.error('验证码写入失败:', err)
+        res.json({ code: 5, msg: '服务暂时不可用，请稍后重试' })
+    }
 });
 
 module.exports = auth
