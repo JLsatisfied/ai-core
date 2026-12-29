@@ -480,7 +480,7 @@ auth.get('/getUser', authenticateToken, async (req, res) => {
 })
 
 // 登录滑块：答案只留在 session，前端只拿到拼图
-auth.get('/sliderCaptcha', (req, res) => {
+auth.get('/getSliderCaptcha', (req, res) => {
     const challenge = createSliderChallenge()
     req.session.slider = { x: challenge.x, expiresAt: challenge.expiresAt }
     req.session.sliderPassed = 0
@@ -496,7 +496,7 @@ auth.get('/sliderCaptcha', (req, res) => {
     })
 })
 
-auth.post('/sliderCaptcha', (req, res) => {
+auth.post('/verifySliderCaptcha', (req, res) => {
     const challenge = req.session.slider
     req.session.slider = null
     const offset = Number(req.body && req.body.x)
