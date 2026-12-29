@@ -24,6 +24,12 @@ const {
     FREE_LOGIN_REFRESH_TTL
 } = require('../middleware/auth')
 const { revokeToken } = require('../util/blacklist')
+const {
+    TOLERANCE,
+    createSliderChallenge,
+    challengeAlive,
+    passAlive
+} = require('../util/sliderCaptcha')
 
 const salt = bcrypt.genSaltSync(10);
 
@@ -360,6 +366,13 @@ auth.post('/login', validateFields(['user', 'password']), async (req, res) => {
             return res.json({ code: 4, msg: '请刷新页面后重试' })
         }
 
+        // 滑块通过只对下一次登录有效，避免同一会话反复提交
+        const sliderPassedAt = req.session.sliderPassed
+        req.session.sliderPassed = 0
+        if (!passAlive(sliderPassedAt)) {
+            return res.json({ code: 3, msg: '请先完成滑块验证' })
+        }
+
         const [results] = await query(
             'select id, username, password, token_version from users where binary username = ? or email = ? limit 1',
             [decryptUser, decryptUser]
@@ -464,6 +477,44 @@ auth.get('/getUser', authenticateToken, async (req, res) => {
     } catch (err) {
         return dbError(res, err)
     }
+})
+
+// 登录滑块：答案只留在 session，前端只拿到拼图
+auth.get('/getSliderCaptcha', (req, res) => {
+    const challenge = createSliderChallenge()
+    req.session.slider = { x: challenge.x, expiresAt: challenge.expiresAt }
+    req.session.sliderPassed = 0
+    res.json({
+        code: 0,
+        bg: challenge.bg,
+        piece: challenge.piece,
+        y: challenge.y,
+        width: challenge.width,
+        height: challenge.height,
+        pieceWidth: challenge.pieceWidth,
+        pieceHeight: challenge.pieceHeight
+    })
+})
+
+auth.post('/verifySliderCaptcha', (req, res) => {
+    const challenge = req.session.slider
+    req.session.slider = null
+    const offset = Number(req.body && req.body.x)
+    const duration = Number(req.body && req.body.duration)
+    if (!challengeAlive(challenge) || !Number.isFinite(offset)) {
+        req.session.sliderPassed = 0
+        return res.json({ code: 1, msg: '滑块验证已失效，请重试' })
+    }
+    if (!Number.isFinite(duration) || duration < 280 || duration > 20000) {
+        req.session.sliderPassed = 0
+        return res.json({ code: 1, msg: '滑块验证失败，请重试' })
+    }
+    if (Math.abs(offset - challenge.x) > TOLERANCE) {
+        req.session.sliderPassed = 0
+        return res.json({ code: 1, msg: '滑块验证失败，请重试' })
+    }
+    req.session.sliderPassed = Date.now()
+    res.json({ code: 0, msg: '验证通过' })
 })
 
 // 验证码生成
