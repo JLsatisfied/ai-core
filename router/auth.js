@@ -38,7 +38,8 @@ const {
     takeSlider,
     saveSliderPassed,
     takeSliderPassed,
-    clearSliderPassed
+    clearSliderPassed,
+    sliderRefreshLimited
 } = require('../util/verifyStore')
 
 const salt = bcrypt.genSaltSync(10);
@@ -462,6 +463,62 @@ auth.post('/logout', (req, res) => {
     res.json({ code: 0, msg: '已退出登录' });
 })
 
+const AVATAR_MAX_CHARS = 3 * 1024 * 1024
+const AVATAR_DATA_URL = /^data:image\/(png|jpeg|jpg);base64,/i
+
+// 修改昵称和头像。用户名只读，这里不接收也不改 username
+auth.post('/updateUser', authenticateToken, async (req, res) => {
+    try {
+        if (!req.user) {
+            return res.status(401).json({ code: 4, msg: '登录状态已失效，请重新登录' })
+        }
+        const nickname = String(req.body && req.body.nickname || '').trim()
+        const imgUrl = req.body && req.body.img_url == null ? '' : String(req.body.img_url)
+        if (!nickname) {
+            return res.json({ code: 7, msg: '昵称不能为空' })
+        }
+        if (nickname.length > 32) {
+            return res.json({ code: 4, msg: '昵称不能超过 32 个字符' })
+        }
+        if (imgUrl) {
+            if (AVATAR_DATA_URL.test(imgUrl)) {
+                if (imgUrl.length > AVATAR_MAX_CHARS) {
+                    return res.json({ code: 4, msg: '头像格式不正确或图片过大' })
+                }
+            } else {
+                const [current] = await query('select img_url from users where id = ? limit 1', [req.user.id])
+                if (!current[0] || current[0].img_url !== imgUrl) {
+                    return res.json({ code: 4, msg: '头像格式不正确或图片过大' })
+                }
+            }
+        }
+        await query(
+            'update users set nickname = ?, img_url = ? where id = ?',
+            [nickname, imgUrl || null, req.user.id]
+        )
+        const [results] = await query(
+            'select id, nickname, username, img_url, appid from users where id = ? limit 1',
+            [req.user.id]
+        )
+        if (!results[0]) {
+            return res.status(401).json({ code: 4, msg: '登录状态已失效，请重新登录' })
+        }
+        res.json({
+            code: 0,
+            msg: '资料已保存',
+            users: {
+                id: results[0].id,
+                nickname: results[0].nickname,
+                username: results[0].username,
+                img_url: results[0].img_url,
+                appid: results[0].appid
+            }
+        })
+    } catch (err) {
+        return dbError(res, err)
+    }
+})
+
 // 获取用户信息
 auth.get('/getUser', authenticateToken, async (req, res) => {
     try {
@@ -491,6 +548,9 @@ auth.get('/getUser', authenticateToken, async (req, res) => {
 // 登录滑块：答案只留在 Redis，前端只拿到拼图
 auth.get('/getSliderCaptcha', async (req, res) => {
     try {
+        if (await sliderRefreshLimited(req)) {
+            return res.json({ code: 4, msg: '操作过于频繁，请稍后再试' })
+        }
         const challenge = createSliderChallenge()
         await saveSlider(req.verifyId, { x: challenge.x, expiresAt: challenge.expiresAt })
         await clearSliderPassed(req.verifyId)

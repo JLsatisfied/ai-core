@@ -5,6 +5,9 @@ const COOKIE_NAME = 'wf_verify'
 const CAPTCHA_TTL = 5 * 60
 const SLIDER_TTL = 2 * 60
 const PASS_TTL = 2 * 60
+const SLIDER_REFRESH_TTL = 60
+const SLIDER_REFRESH_LIMIT = 15
+const SLIDER_REFRESH_IP_LIMIT = 40
 
 const storeKey = (id, name) => `verify:${id}:${name}`
 
@@ -68,6 +71,21 @@ const takeSliderPassed = async (id) => {
 
 const clearSliderPassed = (id) => redis.del(storeKey(id, 'sliderPassed'))
 
+const hitLimit = async (key, limit) => {
+    await redis.set(key, '0', { NX: true, EX: SLIDER_REFRESH_TTL })
+    const count = await redis.incr(key)
+    return count > limit
+}
+
+const clientIp = (req) => String(req.ip || (req.socket && req.socket.remoteAddress) || 'unknown')
+
+// 同一校验标识 1 分钟最多刷新 15 次；同一 IP 放宽到 40 次，挡住换 Cookie 连刷
+const sliderRefreshLimited = async (req) => {
+    const byId = await hitLimit(storeKey(req.verifyId, 'sliderRefresh'), SLIDER_REFRESH_LIMIT)
+    const byIp = await hitLimit(`verify:ip:${clientIp(req)}:sliderRefresh`, SLIDER_REFRESH_IP_LIMIT)
+    return byId || byIp
+}
+
 module.exports = {
     attachVerifyId,
     saveCaptcha,
@@ -77,5 +95,6 @@ module.exports = {
     takeSlider,
     saveSliderPassed,
     takeSliderPassed,
-    clearSliderPassed
+    clearSliderPassed,
+    sliderRefreshLimited
 }
