@@ -47,15 +47,15 @@ const decodeExpMs = (token) => {
  * 校验 refresh token：签名、类型、黑名单。
  * 校验失败直接抛错，由调用方统一返回 401。
  */
-const verifyRefreshToken = (token) => {
+const verifyRefreshToken = async (token) => {
     const payload = jwt.verify(token, REFRESH_SECRET)
     if (payload.typ !== REFRESH_TYPE) throw new Error('invalid token type')
-    if (payload.jti && isTokenBlacklisted(payload.jti)) throw new Error('token revoked')
+    if (payload.jti && await isTokenBlacklisted(payload.jti)) throw new Error('token revoked')
     return payload
 }
 
 // 验证 access token 是否过期和正确（含黑名单检查）
-const authenticateToken = (req, res, next) => {
+const authenticateToken = async (req, res, next) => {
     const authHeader = req.headers['authorization'];
     const token = authHeader && authHeader.split(' ')[1];
     if (!token) return res.status(401).json({ code: 6, msg: INVALID_TOKEN_MESSAGE });
@@ -71,19 +71,21 @@ const authenticateToken = (req, res, next) => {
     if (user.typ === REFRESH_TYPE) {
         return res.status(401).json({ code: 6, msg: INVALID_TOKEN_MESSAGE })
     }
-    if (user.jti && isTokenBlacklisted(user.jti)) {
-        return res.status(401).json({ code: 6, msg: REVOKED_TOKEN_MESSAGE })
+
+    try {
+        if (user.jti && await isTokenBlacklisted(user.jti)) {
+            return res.status(401).json({ code: 6, msg: REVOKED_TOKEN_MESSAGE })
+        }
+        const [rows] = await db.promise().query('select token_version from users where id = ? limit 1', [user.id])
+        const current = rows.length ? Number(rows[0].token_version) || 0 : null
+        if (current === null || current !== (Number(user.tv) || 0)) {
+            return res.status(401).json({ code: 6, msg: REVOKED_TOKEN_MESSAGE })
+        }
+        req.user = user
+        next()
+    } catch (err) {
+        return res.status(500).json({ code: 5, msg: '服务暂时不可用，请稍后重试' })
     }
-    db.promise().query('select token_version from users where id = ? limit 1', [user.id])
-        .then(([rows]) => {
-            const current = rows.length ? Number(rows[0].token_version) || 0 : null
-            if (current === null || current !== (Number(user.tv) || 0)) {
-                return res.status(401).json({ code: 6, msg: REVOKED_TOKEN_MESSAGE })
-            }
-            req.user = user
-            next()
-        })
-        .catch(() => res.status(500).json({ code: 5, msg: '服务暂时不可用，请稍后重试' }))
 }
 
 /** 从 HttpOnly Cookie 或请求体读取 refresh token（浏览器走 Cookie，其它客户端可走 body） */

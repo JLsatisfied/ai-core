@@ -1,23 +1,21 @@
-// Token 黑名单（退出登录、refresh 轮换后失效的 token）
-// key: jti, value: 过期时间戳(ms)
-const tokenBlacklist = new Map()
+const { redis } = require('../config/redisConfig')
 
-// 按需清理：查黑名单时顺带清理已过期条目
-const isTokenBlacklisted = (jti) => {
-    const expiresAt = tokenBlacklist.get(jti)
-    if (!expiresAt) return false
-    if (expiresAt <= Date.now()) {
-        tokenBlacklist.delete(jti)
-        return false
-    }
-    return true
+// Token 黑名单（退出登录、refresh 轮换后失效的 token）
+// Redis key: blacklist:<jti>，TTL 跟 token 剩余有效期一致，过期后自动删除
+const blacklistKey = (jti) => `blacklist:${jti}`
+
+const isTokenBlacklisted = async (jti) => {
+    if (!jti) return false
+    const found = await redis.exists(blacklistKey(jti))
+    return found === 1
 }
 
 // 把已解码的 token（payload 含 jti、exp）加入黑名单，直到它自然过期
-const revokeToken = (payload) => {
-    if (payload && payload.jti && payload.exp) {
-        tokenBlacklist.set(payload.jti, payload.exp * 1000)
-    }
+const revokeToken = async (payload) => {
+    if (!payload || !payload.jti || !payload.exp) return
+    const ttl = payload.exp - Math.floor(Date.now() / 1000)
+    if (ttl <= 0) return
+    await redis.set(blacklistKey(payload.jti), '1', { EX: ttl })
 }
 
-module.exports = { tokenBlacklist, isTokenBlacklisted, revokeToken }
+module.exports = { isTokenBlacklisted, revokeToken }
