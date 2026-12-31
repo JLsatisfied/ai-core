@@ -417,10 +417,20 @@ auth.post('/refresh', async (req, res) => {
     try {
         const refreshToken = getRefreshToken(req)
         if (!refreshToken) throw new Error('missing refresh token')
-        payload = verifyRefreshToken(refreshToken)
+        payload = await verifyRefreshToken(refreshToken)
     } catch (err) {
-        clearRefreshCookie(res)
-        return res.status(401).json({ code: 6, msg: '登录状态已失效，请重新登录' })
+        const tokenInvalid = !err
+            || err.name === 'JsonWebTokenError'
+            || err.name === 'TokenExpiredError'
+            || err.message === 'invalid token type'
+            || err.message === 'token revoked'
+            || err.message === 'missing refresh token'
+        if (tokenInvalid) {
+            clearRefreshCookie(res)
+            return res.status(401).json({ code: 6, msg: '登录状态已失效，请重新登录' })
+        }
+        console.error('刷新登录状态失败:', err)
+        return res.status(500).json({ code: 5, msg: '服务暂时不可用，请稍后重试' })
     }
 
     try {
@@ -436,7 +446,7 @@ auth.post('/refresh', async (req, res) => {
             return res.status(401).json({ code: 6, msg: '登录状态已失效，请重新登录' })
         }
         // 轮换：旧 refresh token 立即作废，防止被窃取后重复使用
-        revokeToken(payload)
+        await revokeToken(payload)
         // 保持原 refresh token 的绝对过期时间，避免无限续期
         const remainingSeconds = payload.exp
             ? Math.max(60, payload.exp - Math.floor(Date.now() / 1000))
@@ -451,16 +461,22 @@ auth.post('/refresh', async (req, res) => {
 })
 
 // 退出登录（access / refresh token 都加入黑名单，并清掉 Cookie）
-auth.post('/logout', (req, res) => {
-    const authHeader = req.headers['authorization']
-    const accessToken = authHeader && authHeader.split(' ')[1]
-    if (accessToken) revokeToken(jwt.decode(accessToken))
+auth.post('/logout', async (req, res) => {
+    try {
+        const authHeader = req.headers['authorization']
+        const accessToken = authHeader && authHeader.split(' ')[1]
+        if (accessToken) await revokeToken(jwt.decode(accessToken))
 
-    const refreshToken = getRefreshToken(req)
-    if (refreshToken) revokeToken(jwt.decode(refreshToken))
+        const refreshToken = getRefreshToken(req)
+        if (refreshToken) await revokeToken(jwt.decode(refreshToken))
 
-    clearRefreshCookie(res)
-    res.json({ code: 0, msg: '已退出登录' });
+        clearRefreshCookie(res)
+        res.json({ code: 0, msg: '已退出登录' })
+    } catch (err) {
+        console.error('退出登录失败:', err)
+        clearRefreshCookie(res)
+        res.status(500).json({ code: 5, msg: '服务暂时不可用，请稍后重试' })
+    }
 })
 
 const AVATAR_MAX_CHARS = 3 * 1024 * 1024
