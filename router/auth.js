@@ -7,6 +7,7 @@ const jwt = require('jsonwebtoken');
 const svgCaptcha = require('svg-captcha');
 const forge = require('node-forge')
 const db = require('../config/mysqlConfig')
+const { formatDateTime, toEpochMs } = require('../util/dateTime')
 const resend = require('../config/resendConfig')
 const validateFields = require('../middleware/validator')
 const crypto = require('crypto')
@@ -24,6 +25,12 @@ const {
     FREE_LOGIN_REFRESH_TTL
 } = require('../middleware/auth')
 const { revokeToken } = require('../util/blacklist')
+const {
+    toPublicUser,
+    readUserCache,
+    writeUserCache,
+    clearUserCache
+} = require('../util/userCache')
 const {
     TOLERANCE,
     createSliderChallenge,
@@ -245,7 +252,7 @@ auth.post('/resetPassword', async (req, res) => {
         const link = `${appOrigin(req)}/reset-password?token=${encodeURIComponent(token)}`
         await query(
             'update users set password_reset_hash = ?, password_reset_expires = ? where id = ?',
-            [hash, expires, row.id]
+            [hash, formatDateTime(expires), row.id]
         )
         const sent = await sendResetMail(email, link)
         if (!sent) {
@@ -279,7 +286,7 @@ auth.post('/confirmReset', async (req, res) => {
             [hash]
         )
         const row = results[0]
-        if (!row || Number(row.password_reset_expires) < Date.now()) {
+        if (!row || (toEpochMs(row.password_reset_expires) || 0) < Date.now()) {
             return res.json({ code: 1, msg: '链接已失效，请重新申请重置' })
         }
         await query(
@@ -348,7 +355,7 @@ auth.post('/register', async (req, res) => {
 
         await query(
             'insert into users (username, password, nickname, email, img_url, ip, appid, created_at) values (?, ?, ?, ?, ?, ?, ?, ?)',
-            [user, bcrypt.hashSync(password, salt), name, email, img_url || null, ip, generateAppId(), Date.now()]
+            [user, bcrypt.hashSync(password, salt), name, email, img_url || null, ip, generateAppId(), formatDateTime(Date.now())]
         )
         await clearCaptcha(req.verifyId)
         return res.json({ code: 0, msg: '注册成功' })
@@ -512,23 +519,11 @@ auth.post('/updateUser', authenticateToken, async (req, res) => {
             'update users set nickname = ?, img_url = ? where id = ?',
             [nickname, imgUrl || null, req.user.id]
         )
-        const [results] = await query(
-            'select id, nickname, username, img_url, appid from users where id = ? limit 1',
-            [req.user.id]
-        )
-        if (!results[0]) {
-            return res.status(401).json({ code: 4, msg: '登录状态已失效，请重新登录' })
-        }
+        // 资料已写入，清掉旧缓存；下次 getUser 再查库回写
+        await clearUserCache(req.user.id)
         res.json({
             code: 0,
-            msg: '资料已保存',
-            users: {
-                id: results[0].id,
-                nickname: results[0].nickname,
-                username: results[0].username,
-                img_url: results[0].img_url,
-                appid: results[0].appid
-            }
+            msg: '资料已保存'
         })
     } catch (err) {
         return dbError(res, err)
@@ -541,20 +536,27 @@ auth.get('/getUser', authenticateToken, async (req, res) => {
         if (!req.user) {
             return res.status(401).json({ code: 4, msg: '登录状态已失效，请重新登录' })
         }
+        const cached = await readUserCache(req.user.id)
+        if (cached) {
+            return res.json({
+                code: 0,
+                msg: '成功',
+                users: cached
+            })
+        }
         const [results] = await query(
             'select id, nickname, username, img_url, appid from users where username = ? AND id = ? limit 1',
             [req.user.name, req.user.id]
         )
+        if (!results[0]) {
+            return res.status(401).json({ code: 4, msg: '登录状态已失效，请重新登录' })
+        }
+        const user = toPublicUser(results[0])
+        await writeUserCache(user)
         res.json({
             code: 0,
             msg: '成功',
-            users: {
-                id: results[0].id,
-                nickname: results[0].nickname,
-                username: results[0].username,
-                img_url: results[0].img_url,
-                appid: results[0].appid,
-            }
+            users: user
         })
     } catch (err) {
         return dbError(res, err)
