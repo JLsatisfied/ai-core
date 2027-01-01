@@ -11,6 +11,7 @@ const db = mysql.createPool({
     enableKeepAlive: true,      // 防长时间空闲被 MySQL 服务端断开
     keepAliveInitialDelay: 30000,
     connectTimeout: 5000,       // 5 秒连接不上即超时
+    dateStrings: true,          // datetime 按 YYYY-MM-DD HH:mm:ss 读出，避免被转成 Date
 });
 
 db.on('error', (err) => {

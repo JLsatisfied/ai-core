@@ -5,7 +5,6 @@ const express = require('express');
 const path = require('path');
 const cors = require('cors');
 const passport = require('passport');
-// const history = require('connect-history-api-fallback');
 const { connectRedis } = require('./config/redisConfig');
 const { attachVerifyId } = require('./util/verifyStore');
 
@@ -31,24 +30,13 @@ require('./config/passport.js')(passport);
 app.use('/aicg', require('./router/user'));
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
-// ==================== 5. 静态文件（在 history fallback 之前注册） ====================
-// app.use('/docs', express.static(path.join(__dirname, 'star')));
-
-// SPA history fallback（仅对主应用生效）
-// app.use(history());
-// app.use('/', express.static(path.join(__dirname, 'dist')));
-// app.use(express.static(path.join(__dirname, 'customerService')));
-// app.get('/kefu.html', (req, res) => {
-//   res.sendFile(path.join(__dirname, 'customerService', 'index.html'));
-// });
-
-// ==================== 6. 全局错误处理 ====================
+// ==================== 5. 全局错误处理 ====================
 app.use((err, req, res, next) => {
   console.error('未捕获错误:', err);
   res.status(500).json({ code: 5, msg: '服务器内部错误' });
 });
 
-// ==================== 7. 启动服务器 ====================
+// ==================== 6. 启动服务器 ====================
 const port = process.env.PORT || 5002;
 connectRedis()
   .then(() => {
@@ -57,6 +45,6 @@ connectRedis()
     });
   })
   .catch((err) => {
-    console.error('Redis连接失败:', err);
+    console.error('服务启动失败:', err);
     process.exit(1);
   });

@@ -31,9 +31,9 @@ CREATE TABLE IF NOT EXISTS `users`  (
   `ip` varchar(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL,
   `appid` char(36) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
   `password_reset_hash` char(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL,
-  `password_reset_expires` bigint NULL DEFAULT NULL,
+  `password_reset_expires` datetime NULL DEFAULT NULL,
   `token_version` int NOT NULL DEFAULT 0,
-  `created_at` bigint NOT NULL DEFAULT 0,
+  `created_at` datetime NOT NULL,
   PRIMARY KEY (`id`) USING BTREE,
   UNIQUE INDEX `uk_users_username`(`username` ASC) USING BTREE,
   UNIQUE INDEX `uk_users_email`(`email` ASC) USING BTREE,
@@ -41,41 +41,44 @@ CREATE TABLE IF NOT EXISTS `users`  (
   INDEX `idx_password_reset_hash`(`password_reset_hash` ASC) USING BTREE
 ) ENGINE = InnoDB CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci ROW_FORMAT = Dynamic;
 
--- 已存在的 users 表不会被上面的 CREATE 改写。旧库收成这个结构时逐条执行，某条已存在就跳过：
--- ALTER TABLE users DROP COLUMN characterClass;
--- ALTER TABLE users MODIFY username varchar(64) NOT NULL;
--- ALTER TABLE users MODIFY nickname varchar(32) NOT NULL;
--- ALTER TABLE users MODIFY email varchar(255) NOT NULL;
--- ALTER TABLE users MODIFY img_url mediumtext NULL;
--- ALTER TABLE users MODIFY ip varchar(128) NULL;
--- ALTER TABLE users MODIFY appid char(36) NOT NULL;
--- ALTER TABLE users ADD COLUMN password_reset_hash char(64) NULL;
--- ALTER TABLE users ADD COLUMN password_reset_expires bigint NULL;
--- ALTER TABLE users ADD COLUMN token_version int NOT NULL DEFAULT 0;
--- ALTER TABLE users ADD COLUMN created_at bigint NOT NULL DEFAULT 0;
--- ALTER TABLE users ADD UNIQUE INDEX uk_users_username (username);
--- ALTER TABLE users ADD UNIQUE INDEX uk_users_email (email);
--- ALTER TABLE users DROP INDEX idx_users_ip;
--- ALTER TABLE users ADD INDEX idx_password_reset_hash (password_reset_hash);
-
--- 旧的线性对话和按分类存放的分支树，当前前端不再使用
-DROP TABLE IF EXISTS `dialogue`;
-DROP TABLE IF EXISTS `dialogue_tree`;
-
 -- ----------------------------
--- 表结构：conversation（一段对话及其全部分支）
--- branches 与前端 ConversationBranches 一致：rootIds、activeLeafId、nodes
+-- 表结构：conversation（会话标题和列表信息）
+-- 正文在 conversation_content，按 user_id + conversation_id 关联
+-- pinned_at 为 1 表示置顶，0 表示不置顶
+-- active_leaf_id 记录当前看到的那条分支末端
 -- ----------------------------
 CREATE TABLE IF NOT EXISTS `conversation`  (
   `id` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
   `user_id` int NOT NULL,
   `title` varchar(80) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
-  `pinned_at` bigint NULL DEFAULT NULL,
-  `created_at` bigint NOT NULL,
-  `updated_at` bigint NOT NULL,
-  `branches` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
+  `pinned_at` tinyint NOT NULL DEFAULT 0,
+  `active_leaf_id` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL DEFAULT '',
+  `created_at` datetime NOT NULL,
+  `updated_at` datetime NOT NULL,
   PRIMARY KEY (`user_id`, `id`) USING BTREE,
   INDEX `idx_conversation_updated`(`user_id` ASC, `updated_at` ASC) USING BTREE
+) ENGINE = InnoDB CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci ROW_FORMAT = Dynamic;
+
+-- ----------------------------
+-- 表结构：conversation_content（会话消息，一条消息一行）
+-- conversation_id 保持不变；parent_id 指向分支上的父消息
+-- role 只存小写 user / assistant
+-- content 是消息正文；thinking_content 是深度思考
+-- inserted_at 是消息时间，格式 YYYY-MM-DD HH:mm:ss
+-- ----------------------------
+CREATE TABLE IF NOT EXISTS `conversation_content`  (
+  `id` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
+  `user_id` int NOT NULL,
+  `conversation_id` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
+  `parent_id` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL,
+  `role` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
+  `content` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
+  `thinking_content` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
+  `inserted_at` datetime NOT NULL,
+  `sources` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL,
+  `citations` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL,
+  PRIMARY KEY (`user_id`, `conversation_id`, `id`) USING BTREE,
+  INDEX `idx_content_parent`(`user_id` ASC, `conversation_id` ASC, `parent_id` ASC) USING BTREE
 ) ENGINE = InnoDB CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci ROW_FORMAT = Dynamic;
 
 -- ----------------------------
@@ -87,8 +90,8 @@ CREATE TABLE IF NOT EXISTS `chat_share`  (
   `conversation_id` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
   `title` varchar(80) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
   `snapshot` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL,
-  `created_at` bigint NOT NULL,
-  `updated_at` bigint NOT NULL,
+  `created_at` datetime NOT NULL,
+  `updated_at` datetime NOT NULL,
   PRIMARY KEY (`id`) USING BTREE,
   UNIQUE INDEX `uk_share_owner`(`user_id` ASC, `conversation_id` ASC) USING BTREE
 ) ENGINE = InnoDB CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci ROW_FORMAT = Dynamic;

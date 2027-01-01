@@ -2,6 +2,7 @@ const crypto = require('crypto')
 const express = require('express')
 const db = require('../config/mysqlConfig')
 const { authenticateToken } = require('../middleware/auth')
+const { formatDateTime, toEpochMs } = require('../util/dateTime')
 
 const share = express.Router()
 const query = (sql, params) => db.promise().query(sql, params)
@@ -57,6 +58,7 @@ share.post('/share', authenticateToken, async (req, res) => {
 
         const userId = req.user.id
         const now = Date.now()
+        const nowText = formatDateTime(now)
         const [existing] = await query(
             'select id from chat_share where user_id = ? and conversation_id = ?',
             [userId, conversationId]
@@ -65,7 +67,7 @@ share.post('/share', authenticateToken, async (req, res) => {
             const id = existing[0].id
             await query(
                 'update chat_share set title = ?, snapshot = ?, updated_at = ? where id = ?',
-                [title, snapshot, now, id]
+                [title, snapshot, nowText, id]
             )
             return res.json({ code: 0, id, updatedAt: now })
         }
@@ -73,7 +75,7 @@ share.post('/share', authenticateToken, async (req, res) => {
         const id = crypto.randomBytes(9).toString('base64url')
         await query(
             'insert into chat_share (id, user_id, conversation_id, title, snapshot, created_at, updated_at) values (?,?,?,?,?,?,?)',
-            [id, userId, conversationId, title, snapshot, now, now]
+            [id, userId, conversationId, title, snapshot, nowText, nowText]
         )
         return res.json({ code: 0, id, updatedAt: now })
     } catch (err) {
@@ -104,7 +106,7 @@ share.get('/share/:id', async (req, res) => {
             code: 0,
             title: rows[0].title || snapshot.title,
             messages: snapshot.messages,
-            updatedAt: Number(rows[0].updated_at) || 0
+            updatedAt: toEpochMs(rows[0].updated_at) || 0
         })
     } catch (err) {
         console.error('读取分享链接失败:', err)
