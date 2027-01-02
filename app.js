@@ -6,6 +6,7 @@ const path = require('path');
 const cors = require('cors');
 const passport = require('passport');
 const { connectRedis } = require('./config/redisConfig');
+const sequelize = require('./config/sequelize');
 const { attachVerifyId } = require('./util/verifyStore');
 
 const app = express();
@@ -38,7 +39,7 @@ app.use((err, req, res, next) => {
 
 // ==================== 6. 启动服务器 ====================
 const port = process.env.PORT || 5002;
-connectRedis()
+Promise.all([connectRedis(), sequelize.authenticate()])
   .then(() => {
     app.listen(port, '0.0.0.0', () => {
       console.log(`服务器启动成功: http://0.0.0.0:${port}`);

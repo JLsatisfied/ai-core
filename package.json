@@ -4,7 +4,11 @@
   "main": "index.js",
   "scripts": {
     "dev": "cross-env NODE_ENV=development nodemon app.js",
-    "start": "cross-env NODE_ENV=production pm2 start app.js"
+    "start": "cross-env NODE_ENV=production pm2 start app.js",
+    "db:migrate": "cross-env NODE_ENV=development sequelize-cli db:migrate",
+    "db:migrate:undo": "cross-env NODE_ENV=development sequelize-cli db:migrate:undo",
+    "db:migrate:status": "cross-env NODE_ENV=development sequelize-cli db:migrate:status",
+    "db:migrate:prod": "cross-env NODE_ENV=production sequelize-cli db:migrate"
   },
   "keywords": [],
   "author": "",
@@ -14,7 +18,8 @@
     "bcryptjs": "^2.4.3",
     "cross-env": "^7.0.3",
     "express": "^4.21.1",
-    "nodemon": "^3.1.7"
+    "nodemon": "^3.1.7",
+    "sequelize-cli": "^6.6.5"
   },
   "dependencies": {
     "axios": "^1.7.9",
@@ -28,6 +33,7 @@
     "passport-jwt": "^4.0.1",
     "redis": "^6.4.0",
     "resend": "^6.12.3",
+    "sequelize": "^6.37.8",
     "svg-captcha": "^1.4.0"
   }
 }

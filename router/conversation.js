@@ -1,10 +1,10 @@
 const express = require('express')
-const db = require('../config/mysqlConfig')
+const { Op } = require('sequelize')
+const { sequelize, Conversation, ConversationContent } = require('../models')
 const { authenticateToken } = require('../middleware/auth')
 const { formatDateTime, toEpochMs } = require('../util/dateTime')
 
 const conversation = express.Router()
-const query = (sql, params) => db.promise().query(sql, params)
 
 const MAX_CONVERSATIONS = 40
 const MAX_NODES = 500
@@ -256,78 +256,57 @@ function branchesFromMessageRows(activeLeafId, rows) {
     return sanitizeBranches({ rootIds, activeLeafId: leaf, nodes })
 }
 
-async function writeBranches(conn, userId, conversationId, branches) {
-    await conn.query(
-        'delete from conversation_content where user_id = ? and conversation_id = ?',
-        [userId, conversationId]
-    )
+async function writeBranches(transaction, userId, conversationId, branches) {
+    await ConversationContent.destroy({
+        where: { user_id: userId, conversation_id: conversationId },
+        transaction
+    })
     const ids = orderedNodeIds(branches.nodes, branches.rootIds)
     if (ids.length) {
-        const values = ids.map((id) => {
+        await ConversationContent.bulkCreate(ids.map((id) => {
             const node = branches.nodes[id]
             const message = node.message || {}
-            return [
+            return {
                 id,
-                userId,
-                conversationId,
-                node.parentId || null,
-                readRole(message.role) || 'assistant',
-                typeof message.content === 'string' ? message.content : '',
-                typeof message.reasoning === 'string' ? message.reasoning : '',
-                formatDateTime(readTime(message.createdAt) || Date.now()),
-                message.sources ? JSON.stringify(message.sources) : null,
-                message.citations ? JSON.stringify(message.citations) : null
-            ]
-        })
-        await conn.query(
-            `insert into conversation_content
-                (id, user_id, conversation_id, parent_id, role, content, thinking_content, inserted_at, sources, citations)
-             values ?`,
-            [values]
-        )
+                user_id: userId,
+                conversation_id: conversationId,
+                parent_id: node.parentId || null,
+                role: readRole(message.role) || 'assistant',
+                content: typeof message.content === 'string' ? message.content : '',
+                thinking_content: typeof message.reasoning === 'string' ? message.reasoning : '',
+                inserted_at: formatDateTime(readTime(message.createdAt) || Date.now()),
+                sources: message.sources ? JSON.stringify(message.sources) : null,
+                citations: message.citations ? JSON.stringify(message.citations) : null
+            }
+        }), { transaction })
     }
-    await conn.query(
-        'update conversation set active_leaf_id = ? where user_id = ? and id = ?',
-        [branches.activeLeafId || '', userId, conversationId]
-    )
+    await Conversation.update({
+        active_leaf_id: branches.activeLeafId || ''
+    }, {
+        where: { user_id: userId, id: conversationId },
+        transaction
+    })
 }
 
-async function deleteConversationRows(conn, userId, ids) {
+async function deleteConversationRows(transaction, userId, ids) {
     if (!ids.length) return
-    await conn.query(
-        'delete from conversation_content where user_id = ? and conversation_id in (?)',
-        [userId, ids]
-    )
-    await conn.query(
-        'delete from conversation where user_id = ? and id in (?)',
-        [userId, ids]
-    )
+    await ConversationContent.destroy({
+        where: { user_id: userId, conversation_id: { [Op.in]: ids } },
+        transaction
+    })
+    await Conversation.destroy({
+        where: { user_id: userId, id: { [Op.in]: ids } },
+        transaction
+    })
 }
 
 async function readMessageRows(userId, conversationId) {
-    const [rows] = await query(
-        `select id, parent_id, role, content, thinking_content, inserted_at, sources, citations
-         from conversation_content
-         where user_id = ? and conversation_id = ?
-         order by inserted_at asc, id asc`,
-        [userId, conversationId]
-    )
-    return rows
-}
-
-async function withTransaction(run) {
-    const conn = await db.promise().getConnection()
-    try {
-        await conn.beginTransaction()
-        const result = await run(conn)
-        await conn.commit()
-        return result
-    } catch (err) {
-        await conn.rollback()
-        throw err
-    } finally {
-        conn.release()
-    }
+    return ConversationContent.findAll({
+        where: { user_id: userId, conversation_id: conversationId },
+        attributes: ['id', 'parent_id', 'role', 'content', 'thinking_content', 'inserted_at', 'sources', 'citations'],
+        order: [['inserted_at', 'ASC'], ['id', 'ASC']],
+        raw: true
+    })
 }
 
 function validId(id) {
@@ -337,14 +316,13 @@ function validId(id) {
 // 当前用户的对话标题列表。正文按会话 id 另查
 conversation.get('/conversations', authenticateToken, async (req, res) => {
     try {
-        const [rows] = await query(
-            `select id, title, pinned_at, created_at, updated_at
-             from conversation
-             where user_id = ?
-             order by pinned_at desc, updated_at desc
-             limit ?`,
-            [req.user.id, MAX_CONVERSATIONS]
-        )
+        const rows = await Conversation.findAll({
+            where: { user_id: req.user.id },
+            attributes: ['id', 'title', 'pinned_at', 'created_at', 'updated_at'],
+            order: [['pinned_at', 'DESC'], ['updated_at', 'DESC']],
+            limit: MAX_CONVERSATIONS,
+            raw: true
+        })
         return res.json({ code: 0, data: rows.map(toConversationMeta) })
     } catch (err) {
         console.error('读取对话列表失败:', err)
@@ -359,22 +337,20 @@ conversation.get('/conversations/detail', authenticateToken, async (req, res) =>
         if (!validId(id)) {
             return res.json({ code: 1, msg: '对话不存在' })
         }
-        const [rows] = await query(
-            `select id, title, pinned_at, active_leaf_id, created_at, updated_at
-             from conversation
-             where user_id = ? and id = ?
-             limit 1`,
-            [req.user.id, id]
-        )
-        if (!rows[0]) {
+        const row = await Conversation.findOne({
+            where: { user_id: req.user.id, id },
+            attributes: ['id', 'title', 'pinned_at', 'active_leaf_id', 'created_at', 'updated_at'],
+            raw: true
+        })
+        if (!row) {
             return res.json({ code: 1, msg: '对话不存在' })
         }
         const messageRows = await readMessageRows(req.user.id, id)
         return res.json({
             code: 0,
             data: {
-                ...toConversationMeta(rows[0]),
-                branches: branchesFromMessageRows(rows[0].active_leaf_id, messageRows)
+                ...toConversationMeta(row),
+                branches: branchesFromMessageRows(row.active_leaf_id, messageRows)
             }
         })
     } catch (err) {
@@ -404,34 +380,47 @@ conversation.post('/conversations/save', authenticateToken, async (req, res) => 
         const pinnedAt = readPinned(body.pinnedAt)
         const userId = req.user.id
 
-        await withTransaction(async (conn) => {
-            const [countRows] = await conn.query(
-                'select count(*) as total from conversation where user_id = ? and id <> ?',
-                [userId, id]
-            )
-            const extra = Math.floor(Number(countRows[0].total) - (MAX_CONVERSATIONS - 1))
+        await sequelize.transaction(async (transaction) => {
+            const total = await Conversation.count({
+                where: { user_id: userId, id: { [Op.ne]: id } },
+                transaction
+            })
+            const extra = Math.floor(Number(total) - (MAX_CONVERSATIONS - 1))
             if (Number.isInteger(extra) && extra > 0) {
-                const [oldRows] = await conn.query(
-                    `select id from conversation
-                     where user_id = ? and id <> ?
-                     order by pinned_at asc, updated_at asc
-                     limit ${extra}`,
-                    [userId, id]
-                )
-                await deleteConversationRows(conn, userId, oldRows.map((row) => row.id))
+                const oldRows = await Conversation.findAll({
+                    where: { user_id: userId, id: { [Op.ne]: id } },
+                    attributes: ['id'],
+                    order: [['pinned_at', 'ASC'], ['updated_at', 'ASC']],
+                    limit: extra,
+                    transaction,
+                    raw: true
+                })
+                await deleteConversationRows(transaction, userId, oldRows.map((row) => row.id))
             }
 
-            await conn.query(
-                `insert into conversation (id, user_id, title, pinned_at, active_leaf_id, created_at, updated_at)
-                 values (?, ?, ?, ?, ?, ?, ?) as new_row
-                 on duplicate key update
-                    title = new_row.title,
-                    pinned_at = new_row.pinned_at,
-                    active_leaf_id = new_row.active_leaf_id,
-                    updated_at = new_row.updated_at`,
-                [id, userId, title, pinnedAt, branches.activeLeafId || '', formatDateTime(createdAt), formatDateTime(updatedAt)]
-            )
-            await writeBranches(conn, userId, id, branches)
+            const existing = await Conversation.findOne({
+                where: { user_id: userId, id },
+                transaction
+            })
+            if (existing) {
+                await existing.update({
+                    title,
+                    pinned_at: pinnedAt,
+                    active_leaf_id: branches.activeLeafId || '',
+                    updated_at: formatDateTime(updatedAt)
+                }, { transaction })
+            } else {
+                await Conversation.create({
+                    id,
+                    user_id: userId,
+                    title,
+                    pinned_at: pinnedAt,
+                    active_leaf_id: branches.activeLeafId || '',
+                    created_at: formatDateTime(createdAt),
+                    updated_at: formatDateTime(updatedAt)
+                }, { transaction })
+            }
+            await writeBranches(transaction, userId, id, branches)
         })
         return res.json({ code: 0 })
     } catch (err) {
@@ -448,11 +437,12 @@ conversation.post('/conversations/pin', authenticateToken, async (req, res) => {
             return res.json({ code: 1, msg: '对话不存在' })
         }
         const pinnedAt = readPinned(req.body && req.body.pinnedAt)
-        const [result] = await query(
-            'update conversation set pinned_at = ? where user_id = ? and id = ?',
-            [pinnedAt, req.user.id, id]
-        )
-        if (!result.affectedRows) {
+        const [affected] = await Conversation.update({
+            pinned_at: pinnedAt
+        }, {
+            where: { user_id: req.user.id, id }
+        })
+        if (!affected) {
             return res.json({ code: 1, msg: '对话不存在' })
         }
         return res.json({ code: 0, msg: pinnedAt ? '置顶成功' : '已取消置顶', pinnedAt })
@@ -468,8 +458,8 @@ conversation.post('/conversations/delete', authenticateToken, async (req, res) =
         if (!validId(id)) {
             return res.json({ code: 0 })
         }
-        await withTransaction(async (conn) => {
-            await deleteConversationRows(conn, req.user.id, [id])
+        await sequelize.transaction(async (transaction) => {
+            await deleteConversationRows(transaction, req.user.id, [id])
         })
         return res.json({ code: 0 })
     } catch (err) {

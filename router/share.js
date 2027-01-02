@@ -1,11 +1,10 @@
 const crypto = require('crypto')
 const express = require('express')
-const db = require('../config/mysqlConfig')
+const { ChatShare } = require('../models')
 const { authenticateToken } = require('../middleware/auth')
 const { formatDateTime, toEpochMs } = require('../util/dateTime')
 
 const share = express.Router()
-const query = (sql, params) => db.promise().query(sql, params)
 
 function clip(value, max) {
     return typeof value === 'string' ? value.slice(0, max) : ''
@@ -59,24 +58,30 @@ share.post('/share', authenticateToken, async (req, res) => {
         const userId = req.user.id
         const now = Date.now()
         const nowText = formatDateTime(now)
-        const [existing] = await query(
-            'select id from chat_share where user_id = ? and conversation_id = ?',
-            [userId, conversationId]
-        )
-        if (existing.length > 0) {
-            const id = existing[0].id
-            await query(
-                'update chat_share set title = ?, snapshot = ?, updated_at = ? where id = ?',
-                [title, snapshot, nowText, id]
-            )
+        const existing = await ChatShare.findOne({
+            where: { user_id: userId, conversation_id: conversationId },
+            attributes: ['id']
+        })
+        if (existing) {
+            const id = existing.id
+            await ChatShare.update({
+                title,
+                snapshot,
+                updated_at: nowText
+            }, { where: { id } })
             return res.json({ code: 0, id, updatedAt: now })
         }
 
         const id = crypto.randomBytes(9).toString('base64url')
-        await query(
-            'insert into chat_share (id, user_id, conversation_id, title, snapshot, created_at, updated_at) values (?,?,?,?,?,?,?)',
-            [id, userId, conversationId, title, snapshot, nowText, nowText]
-        )
+        await ChatShare.create({
+            id,
+            user_id: userId,
+            conversation_id: conversationId,
+            title,
+            snapshot,
+            created_at: nowText,
+            updated_at: nowText
+        })
         return res.json({ code: 0, id, updatedAt: now })
     } catch (err) {
         console.error('创建分享链接失败:', err)
@@ -91,22 +96,22 @@ share.get('/share/:id', async (req, res) => {
         if (!/^[A-Za-z0-9_-]{8,24}$/.test(id)) {
             return res.json({ code: 1, msg: '链接不存在或已失效' })
         }
-        const [rows] = await query(
-            'select title, snapshot, updated_at from chat_share where id = ?',
-            [id]
-        )
-        if (rows.length === 0) {
+        const row = await ChatShare.findOne({
+            where: { id },
+            attributes: ['title', 'snapshot', 'updated_at']
+        })
+        if (!row) {
             return res.json({ code: 1, msg: '链接不存在或已失效' })
         }
-        const snapshot = readSnapshot(rows[0].snapshot)
+        const snapshot = readSnapshot(row.snapshot)
         if (!snapshot) {
             return res.json({ code: 1, msg: '链接不存在或已失效' })
         }
         return res.json({
             code: 0,
-            title: rows[0].title || snapshot.title,
+            title: row.title || snapshot.title,
             messages: snapshot.messages,
-            updatedAt: toEpochMs(rows[0].updated_at) || 0
+            updatedAt: toEpochMs(row.updated_at) || 0
         })
     } catch (err) {
         console.error('读取分享链接失败:', err)

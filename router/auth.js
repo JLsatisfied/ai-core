@@ -6,7 +6,8 @@ const bcrypt = require('bcryptjs')
 const jwt = require('jsonwebtoken');
 const svgCaptcha = require('svg-captcha');
 const forge = require('node-forge')
-const db = require('../config/mysqlConfig')
+const { Op, fn, col, where } = require('sequelize')
+const { sequelize, User } = require('../models')
 const { formatDateTime, toEpochMs } = require('../util/dateTime')
 const resend = require('../config/resendConfig')
 const validateFields = require('../middleware/validator')
@@ -70,8 +71,6 @@ const decryptData = (encryptedData) => {
         return ''
     }
 };
-
-const query = (sql, params) => db.promise().query(sql, params)
 
 const dbError = (res, err) => {
     console.error('数据库错误:', err)
@@ -200,20 +199,27 @@ auth.post('/changePassword', async (req, res) => {
         const decryptPassword = decryptData(password)
         const decryptNewPassword = decryptData(newPassword)
 
-        const [results] = await query('select id, password from users where username = ? limit 1', [decryptUser])
-        if (results.length === 0) {
+        const account = await User.findOne({
+            where: { username: decryptUser },
+            attributes: ['id', 'password']
+        })
+        if (!account) {
             return res.json({ code: 1, msg: '账号不存在' })
         }
 
-        const isMatch = bcrypt.compareSync(decryptPassword, results[0].password);
+        const isMatch = bcrypt.compareSync(decryptPassword, account.password);
         if (!isMatch) {
             return res.json({ code: 2, msg: '当前密码不正确' })
         }
 
-        await query(
-            'update users set password = ?, token_version = token_version + 1, password_reset_hash = null, password_reset_expires = null where username = ?',
-            [bcrypt.hashSync(decryptNewPassword, salt), decryptUser]
-        )
+        await sequelize.transaction(async (transaction) => {
+            await User.update({
+                password: bcrypt.hashSync(decryptNewPassword, salt),
+                password_reset_hash: null,
+                password_reset_expires: null
+            }, { where: { id: account.id }, transaction })
+            await User.increment('token_version', { by: 1, where: { id: account.id }, transaction })
+        })
         return res.json({ code: 0, msg: '密码修改成功' })
     } catch (err) {
         return dbError(res, err)
@@ -238,8 +244,10 @@ auth.post('/resetPassword', async (req, res) => {
             return res.json({ code: 4, msg: '操作过于频繁，请 1 小时后再试' })
         }
 
-        const [results] = await query('select id, email from users where username = ? limit 1', [user])
-        const row = results[0]
+        const row = await User.findOne({
+            where: { username: user },
+            attributes: ['id', 'email']
+        })
         const emailMatches = row && String(row.email || '').trim().toLowerCase() === email.toLowerCase()
         if (!emailMatches) {
             countReset(user)
@@ -250,16 +258,16 @@ auth.post('/resetPassword', async (req, res) => {
         const hash = crypto.createHash('sha256').update(token).digest('hex')
         const expires = Date.now() + RESET_TTL_MS
         const link = `${appOrigin(req)}/reset-password?token=${encodeURIComponent(token)}`
-        await query(
-            'update users set password_reset_hash = ?, password_reset_expires = ? where id = ?',
-            [hash, formatDateTime(expires), row.id]
-        )
+        await User.update({
+            password_reset_hash: hash,
+            password_reset_expires: formatDateTime(expires)
+        }, { where: { id: row.id } })
         const sent = await sendResetMail(email, link)
         if (!sent) {
-            await query(
-                'update users set password_reset_hash = null, password_reset_expires = null where id = ?',
-                [row.id]
-            )
+            await User.update({
+                password_reset_hash: null,
+                password_reset_expires: null
+            }, { where: { id: row.id } })
             return res.status(500).json({ code: 4, msg: '邮件发送失败，请稍后重试' })
         }
         countReset(user)
@@ -281,18 +289,21 @@ auth.post('/confirmReset', async (req, res) => {
             return res.json({ code: 4, msg: '密码强度不足：长度不少于 8 位，且需包含大小写字母、数字或特殊字符中的至少两种' })
         }
         const hash = crypto.createHash('sha256').update(token).digest('hex')
-        const [results] = await query(
-            'select id, password_reset_expires from users where password_reset_hash = ? limit 1',
-            [hash]
-        )
-        const row = results[0]
+        const row = await User.findOne({
+            where: { password_reset_hash: hash },
+            attributes: ['id', 'password_reset_expires']
+        })
         if (!row || (toEpochMs(row.password_reset_expires) || 0) < Date.now()) {
             return res.json({ code: 1, msg: '链接已失效，请重新申请重置' })
         }
-        await query(
-            'update users set password = ?, password_reset_hash = null, password_reset_expires = null, token_version = token_version + 1 where id = ?',
-            [bcrypt.hashSync(password, salt), row.id]
-        )
+        await sequelize.transaction(async (transaction) => {
+            await User.update({
+                password: bcrypt.hashSync(password, salt),
+                password_reset_hash: null,
+                password_reset_expires: null
+            }, { where: { id: row.id }, transaction })
+            await User.increment('token_version', { by: 1, where: { id: row.id }, transaction })
+        })
         return res.json({ code: 0, msg: '密码已更新，请使用新密码登录' })
     } catch (err) {
         return dbError(res, err)
@@ -332,19 +343,19 @@ auth.post('/register', async (req, res) => {
         }
 
         if (REGISTER_IP_LIMIT) {
-            const [ipResults] = await query('select id from users where ip = ? limit 1', [ip])
-            if (ipResults.length > 0) {
+            const ipAccount = await User.findOne({ where: { ip }, attributes: ['id'] })
+            if (ipAccount) {
                 return res.json({ code: 2, msg: '当前网络已注册过账号，同一网络仅可注册一个账号' })
             }
         }
 
-        const [userResults] = await query('select id from users where username = ? limit 1', [user])
-        if (userResults.length > 0) {
+        const existingUser = await User.findOne({ where: { username: user }, attributes: ['id'] })
+        if (existingUser) {
             return res.json({ code: 1, msg: '该账号已被注册' })
         }
 
-        const [emailResults] = await query('select id from users where email = ? limit 1', [email])
-        if (emailResults.length > 0) {
+        const existingEmail = await User.findOne({ where: { email }, attributes: ['id'] })
+        if (existingEmail) {
             return res.json({ code: 1, msg: '该邮箱已被注册' })
         }
 
@@ -353,19 +364,27 @@ auth.post('/register', async (req, res) => {
             return res.json({ code: 3, msg: '验证码不正确' })
         }
 
-        await query(
-            'insert into users (username, password, nickname, email, img_url, ip, appid, created_at) values (?, ?, ?, ?, ?, ?, ?, ?)',
-            [user, bcrypt.hashSync(password, salt), name, email, img_url || null, ip, generateAppId(), formatDateTime(Date.now())]
-        )
+        await User.create({
+            username: user,
+            password: bcrypt.hashSync(password, salt),
+            nickname: name,
+            email,
+            img_url: img_url || null,
+            ip,
+            appid: generateAppId(),
+            created_at: formatDateTime(Date.now())
+        })
         await clearCaptcha(req.verifyId)
         return res.json({ code: 0, msg: '注册成功' })
     } catch (err) {
-        if (err && err.code === 'ER_DUP_ENTRY') {
-            const key = String(err.sqlMessage || '')
-            if (key.includes('uk_users_email')) {
+        if (err && err.name === 'SequelizeUniqueConstraintError') {
+            const fields = err.fields || {}
+            const paths = (err.errors || []).map((item) => item.path)
+            const message = String((err.parent && err.parent.sqlMessage) || err.message || '')
+            if (fields.uk_users_email || paths.includes('email') || message.includes('uk_users_email')) {
                 return res.json({ code: 1, msg: '该邮箱已被注册' })
             }
-            if (key.includes('uk_users_username')) {
+            if (fields.uk_users_username || paths.includes('username') || message.includes('uk_users_username')) {
                 return res.json({ code: 1, msg: '该账号已被注册' })
             }
         }
@@ -390,17 +409,23 @@ auth.post('/login', validateFields(['user', 'password']), async (req, res) => {
             return res.json({ code: 3, msg: '请先完成滑块验证' })
         }
 
-        const [results] = await query(
-            'select id, username, password, token_version from users where binary username = ? or email = ? limit 1',
-            [decryptUser, decryptUser]
-        )
-        const passwordMatches = results.length > 0 && bcrypt.compareSync(decryptPassword, results[0].password)
+        // 账号按大小写精确匹配，邮箱仍走库的默认校对规则
+        const account = await User.findOne({
+            where: {
+                [Op.or]: [
+                    where(fn('BINARY', col('username')), decryptUser),
+                    { email: decryptUser }
+                ]
+            },
+            attributes: ['id', 'username', 'password', 'token_version']
+        })
+        const passwordMatches = account && bcrypt.compareSync(decryptPassword, account.password)
         if (!passwordMatches) {
             return res.json({ code: 1, msg: '账号或密码不正确' })
         }
 
         try {
-            const userRow = results[0]
+            const userRow = account
             const accessToken = signAccessToken(userRow)
             const refreshToken = signRefreshToken(
                 userRow,
@@ -441,13 +466,15 @@ auth.post('/refresh', async (req, res) => {
     }
 
     try {
-        const [results] = await query('select id, username, token_version from users where id = ? limit 1', [payload.id])
-        if (results.length === 0) {
+        const userRow = await User.findOne({
+            where: { id: payload.id },
+            attributes: ['id', 'username', 'token_version']
+        })
+        if (!userRow) {
             clearRefreshCookie(res)
             return res.status(401).json({ code: 6, msg: '登录状态已失效，请重新登录' })
         }
 
-        const userRow = results[0]
         if ((Number(payload.tv) || 0) !== (Number(userRow.token_version) || 0)) {
             clearRefreshCookie(res)
             return res.status(401).json({ code: 6, msg: '登录状态已失效，请重新登录' })
@@ -509,16 +536,19 @@ auth.post('/updateUser', authenticateToken, async (req, res) => {
                     return res.json({ code: 4, msg: '头像格式不正确或图片过大' })
                 }
             } else {
-                const [current] = await query('select img_url from users where id = ? limit 1', [req.user.id])
-                if (!current[0] || current[0].img_url !== imgUrl) {
+                const current = await User.findOne({
+                    where: { id: req.user.id },
+                    attributes: ['img_url']
+                })
+                if (!current || current.img_url !== imgUrl) {
                     return res.json({ code: 4, msg: '头像格式不正确或图片过大' })
                 }
             }
         }
-        await query(
-            'update users set nickname = ?, img_url = ? where id = ?',
-            [nickname, imgUrl || null, req.user.id]
-        )
+        await User.update({
+            nickname,
+            img_url: imgUrl || null
+        }, { where: { id: req.user.id } })
         // 资料已写入，清掉旧缓存；下次 getUser 再查库回写
         await clearUserCache(req.user.id)
         res.json({
@@ -544,14 +574,14 @@ auth.get('/getUser', authenticateToken, async (req, res) => {
                 users: cached
             })
         }
-        const [results] = await query(
-            'select id, nickname, username, img_url, appid from users where username = ? AND id = ? limit 1',
-            [req.user.name, req.user.id]
-        )
-        if (!results[0]) {
+        const row = await User.findOne({
+            where: { username: req.user.name, id: req.user.id },
+            attributes: ['id', 'nickname', 'username', 'img_url', 'appid']
+        })
+        if (!row) {
             return res.status(401).json({ code: 4, msg: '登录状态已失效，请重新登录' })
         }
-        const user = toPublicUser(results[0])
+        const user = toPublicUser(row)
         await writeUserCache(user)
         res.json({
             code: 0,

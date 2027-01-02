@@ -1,6 +1,6 @@
 const jwt = require('jsonwebtoken')
 const crypto = require('crypto')
-const db = require('../config/mysqlConfig')
+const { User } = require('../models')
 const { isTokenBlacklisted } = require('../util/blacklist')
 
 // access token 和 refresh token 用不同密钥（未单独配置时回退到 JWT_SECRET，靠 typ 区分用途）
@@ -76,8 +76,11 @@ const authenticateToken = async (req, res, next) => {
         if (user.jti && await isTokenBlacklisted(user.jti)) {
             return res.status(401).json({ code: 6, msg: REVOKED_TOKEN_MESSAGE })
         }
-        const [rows] = await db.promise().query('select token_version from users where id = ? limit 1', [user.id])
-        const current = rows.length ? Number(rows[0].token_version) || 0 : null
+        const account = await User.findOne({
+            where: { id: user.id },
+            attributes: ['token_version']
+        })
+        const current = account ? Number(account.token_version) || 0 : null
         if (current === null || current !== (Number(user.tv) || 0)) {
             return res.status(401).json({ code: 6, msg: REVOKED_TOKEN_MESSAGE })
         }
